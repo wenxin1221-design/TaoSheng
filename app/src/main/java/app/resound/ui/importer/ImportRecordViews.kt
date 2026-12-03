@@ -154,6 +154,23 @@ fun ImportRecordSheet(id: Long, onOpenEvent: (MemoryEvent) -> Unit, onDismiss: (
             app.resound.ui.transcript.LinePlayer.play(context, lines, 0, app.resound.ui.transcript.PlaySource.Import(r.id))
         }
         if (r.segmentIds.isNotEmpty()) ActionButton("导出录音", ActionKind.Secondary) { exporting = true }
+        if (AppGraph.isTopicsReady && r.segmentIds.isNotEmpty() && r.endAt > r.startAt) {
+            ActionButton("转为专题", ActionKind.Secondary, enabled = r.status != ImportRecordStatus.Transcribing) {
+                val defaultKind = when (r.kind) {
+                    ImportKind.Meeting -> app.resound.topic.TopicKind.Meeting
+                    ImportKind.Training -> app.resound.topic.TopicKind.Training
+                    ImportKind.Call -> app.resound.topic.TopicKind.Call
+                    ImportKind.Normal -> app.resound.topic.TopicKind.Normal
+                }
+                app.resound.ui.topic.TopicUi.creatingImport = app.resound.ui.topic.TopicImportSeed(
+                    startAt = r.startAt,
+                    endAt = r.endAt,
+                    title = r.defaultTitle ?: r.fileName.substringBeforeLast('.'),
+                    kind = defaultKind,
+                )
+                onDismiss()
+            }
+        }
         // 整理出的事
         if (mine.isNotEmpty()) {
             Text("整理出的 ${mine.size} 件事", style = RsType.caption.copy(fontWeight = FontWeight.Medium), color = c.textTertiary)

@@ -232,7 +232,11 @@ internal class DeviceInputs(
             if (plugin && beforeLive) sync.join()
             // 租约保护启动/控制，持续通知的收集不占住补传租约；与旧链路的实时+文件并行行为一致。
             live = hub.withConnection(row.address, LeaseOwner.LiveAudio) { connection ->
-                (connection.live ?: throw DeviceException(ErrorCode.Unsupported)).also { it.start() }
+                connection.live?.also { it.start() }
+            }
+            if (live == null) {
+                if (plugin && !beforeLive) sync.join()
+                return@coroutineScope
             }
             if (plugin && !beforeLive) sync.start()
             live.frames.collect { chunk ->

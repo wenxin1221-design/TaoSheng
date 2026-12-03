@@ -68,8 +68,12 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
     private var lightId = 0
     override var identity = DeviceIdentity(DeviceId(platformIdentity), IdScope.PlatformLocal, "Anker", "D3200")
         private set
-    override val capabilities = setOf(Capability.LiveAudio, Capability.Files, Capability.Battery, Capability.Storage,
-        Capability.Record, Capability.Settings, Capability.Light, Capability.AndroidOnlyLight)
+    private val filesOnly get() = session.store.getString("filesOnly") == "true"
+    override val capabilities: Set<Capability> get() = buildSet {
+        if (!filesOnly) add(Capability.LiveAudio)
+        addAll(listOf(Capability.Files, Capability.Battery, Capability.Storage,
+            Capability.Record, Capability.Settings, Capability.Light, Capability.AndroidOnlyLight))
+    }
     override val status = mutableStatus.asStateFlow()
     override val closed = failures.asSharedFlow()
     override val binding: DeviceBinding? = null
@@ -239,6 +243,7 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
     }
     override val settings = object : DeviceSettings {
         override suspend fun schema() = buildList {
+            add(SettingItem("filesOnly",SettingKind.Switch,LocalizedText("仅同步录音文件（不作实时麦克风）"),SettingValue.Bool(filesOnly)))
             add(SettingItem("autoStart",SettingKind.Switch,LocalizedText("自动开始设备录音"),SettingValue.Bool(session.store.getString("autoStart")=="true")))
             add(SettingItem("autoSync",SettingKind.Switch,LocalizedText("自动补传"),SettingValue.Bool(session.store.getString("autoSync")!="false")))
             if (session.extras is LocalFileNetworkExtras && info.firmware.startsWith("04.92")) {
@@ -256,7 +261,7 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
                 val port = (session.extras as? LocalFileNetworkExtras)?.fileNetwork ?: throw DeviceException(ErrorCode.Unsupported)
                 if (!info.firmware.startsWith("04.92")) throw DeviceException(ErrorCode.Unsupported)
                 if (key == "resetFileNetworkTrust") { if (value.value) port.clearPeerTrust();return SettingValue.Bool(false) }
-            } else if (key !in setOf("autoStart","autoSync")) throw DeviceException(ErrorCode.BadArgs)
+            } else if (key !in setOf("filesOnly","autoStart","autoSync")) throw DeviceException(ErrorCode.BadArgs)
             session.store.putString(key,value.value.toString()); return value
         }
     }
@@ -268,7 +273,8 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
         session.store.putString("coverage:$file",merged.joinToString(";") { "${it.from}:${it.until}" })
     }
     private val pendingCoverage = MutableStateFlow<Map<String,List<MillisRange>>>(emptyMap())
-    override val live = object : LiveAudio {
+    override val live: LiveAudio? get() = if (filesOnly) null else liveAudio
+    private val liveAudio = object : LiveAudio {
         override suspend fun start() {
             if (wifi.handedOff) throw DeviceException(ErrorCode.Disconnected,"reconnect Bluetooth after fast transfer")
             stopped.value = false

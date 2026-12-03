@@ -185,6 +185,22 @@ class D3200DriverTest {
         catch (e:DeviceException) { assertEquals(ErrorCode.StateConflict,e.code) }
         connection.close()
     }
+    @Test fun filesOnlyDisablesLiveAudioWhileKeepingFileSync() = runTest {
+        val session = Session(); session.fakeLink.recording = false
+        val connection = D3200Driver().open(session)
+        try {
+            assertTrue(Capability.LiveAudio in connection.capabilities)
+            assertTrue(connection.live != null)
+            connection.settings!!.set("filesOnly", SettingValue.Bool(true))
+            assertTrue(Capability.LiveAudio !in connection.capabilities)
+            assertEquals(null, connection.live)
+            assertTrue(Capability.Files in connection.capabilities)
+            assertEquals(1, connection.files!!.list().size)
+            connection.settings!!.set("filesOnly", SettingValue.Bool(false))
+            assertTrue(Capability.LiveAudio in connection.capabilities)
+            assertTrue(connection.live != null)
+        } finally { connection.close() }
+    }
     @Test fun liveAudioOnLightSerialIsNotConsumedAsAReceipt() = runTest {
         checkSerialAudio(backfill = false)
     }

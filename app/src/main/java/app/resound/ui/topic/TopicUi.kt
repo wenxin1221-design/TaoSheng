@@ -53,6 +53,14 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 
+/** 从导入记录转为专题时的预填信息 */
+data class TopicImportSeed(
+    val startAt: Long,
+    val endAt: Long,
+    val title: String?,
+    val kind: TopicKind = TopicKind.Meeting,
+)
+
 /** 卡 135 专题录音的界面入口；面板都挂在 AppShell 上，任何页面都能打开 */
 object TopicUi {
     var openTopic by mutableStateOf<Long?>(null)
@@ -63,6 +71,8 @@ object TopicUi {
     /** 事后补：从某件事出发（可连带前后几件），或为 null 时按时间段 */
     var creatingFrom by mutableStateOf<MemoryEvent?>(null)
     var creatingRange by mutableStateOf(false)
+    /** 从导入记录一键转为专题 */
+    var creatingImport by mutableStateOf<TopicImportSeed?>(null)
     /** 从其他页面直接开始某类专题（如原话设置里的“开始培训专题”） */
     var starting by mutableStateOf<TopicKind?>(null)
 }
@@ -308,6 +318,7 @@ fun TopicHost() {
     if (TopicUi.scheduling) TopicScheduleSheet { TopicUi.scheduling = false }
     TopicUi.creatingFrom?.let { e -> TopicCreateSheet(e) { TopicUi.creatingFrom = null } }
     if (TopicUi.creatingRange) TopicCreateSheet(null) { TopicUi.creatingRange = false }
+    TopicUi.creatingImport?.let { seed -> TopicCreateSheet(null, initial = seed) { TopicUi.creatingImport = null } }
     TopicUi.starting?.let { k ->
         val current by AppGraph.topics.current.collectAsStateWithLifecycle()
         // 与聆听面板里的“专题录音”一节相同：开始、预约、忘了点开始时事后选一段时间；进行中则直接操作
@@ -799,29 +810,35 @@ fun TopicScheduleSheet(onDismiss: () -> Unit) {
  * 不传事件时按时间段选。先预览会替换哪些事，再确认。
  */
 @Composable
-fun TopicCreateSheet(from: MemoryEvent?, onDismiss: () -> Unit) {
+fun TopicCreateSheet(from: MemoryEvent?, initial: TopicImportSeed? = null, onDismiss: () -> Unit) {
     val c = Rs.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var kind by remember { mutableStateOf(TopicKind.Meeting) }
-    var name by remember { mutableStateOf("") }
+    var kind by remember(initial) { mutableStateOf(initial?.kind ?: TopicKind.Meeting) }
+    var name by remember(initial) { mutableStateOf(initial?.title.orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     // 按事件
     val day = from?.let { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalDate() } ?: LocalDate.now()
     val dayEvents = if (from != null && AppGraph.isMemoryReady) remember(day) { AppGraph.memory.events(day.toKotlinLocalDate()) }.collectAsStateWithLifecycle(initialValue = null).value.orEmpty() else emptyList()
     val nearby = dayEvents.filter { from != null && it.endAt > from.startAt - 3 * 3600_000L && it.startAt < from.endAt + 3 * 3600_000L }.sortedBy { it.startAt }
     var picked by remember(from?.id) { mutableStateOf(setOfNotNull(from?.id)) }
-    // 按时间段
+    // 按时间段（从导入记录进入时预填精确起止时间；用户手动改过选择器后再按分钟取整）
     val now = java.time.LocalDateTime.now().withSecond(0).withNano(0)
-    var rFrom by remember { mutableStateOf(now.minusHours(1).let { it.toLocalDate() to it.toLocalTime() }) }
-    var rTo by remember { mutableStateOf(now.toLocalDate() to now.toLocalTime()) }
+    val seedFrom = initial?.let { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalDateTime().withSecond(0).withNano(0) }
+    val seedTo = initial?.let { Instant.ofEpochMilli(it.endAt).atZone(zone).toLocalDateTime().withSecond(0).withNano(0) }
+    var rFrom by remember(initial) { mutableStateOf((seedFrom ?: now.minusHours(1)).let { it.toLocalDate() to it.toLocalTime() }) }
+    var rTo by remember(initial) { mutableStateOf((seedTo ?: now).let { it.toLocalDate() to it.toLocalTime() }) }
+    var rangeEdited by remember(initial) { mutableStateOf(false) }
     fun ms(p: Pair<LocalDate, LocalTime>) = p.first.atTime(p.second).atZone(zone).toInstant().toEpochMilli()
-    val rangeValid = ms(rFrom) < ms(rTo)
-    val preview by produceState<app.resound.topic.TopicReplacePreview?>(null, picked, rFrom, rTo) {
+    val effectiveStart = if (initial != null && !rangeEdited) initial.startAt else ms(rFrom)
+    val effectiveEnd = if (initial != null && !rangeEdited) initial.endAt else ms(rTo)
+    val rangeValid = effectiveStart < effectiveEnd
+    val minPickDay = minOf(LocalDate.now().minusDays(30), rFrom.first)
+    val preview by produceState<app.resound.topic.TopicReplacePreview?>(null, picked, effectiveStart, effectiveEnd) {
         value = null
         value = runCatching {
             if (from != null) picked.takeIf { it.isNotEmpty() }?.let { AppGraph.topics.previewFromEvents(it.toList()) }
-            else if (rangeValid) AppGraph.topics.previewFromRange(ms(rFrom), ms(rTo)) else null
+            else if (rangeValid) AppGraph.topics.previewFromRange(effectiveStart, effectiveEnd) else null
         }.getOrNull()
     }
     RsSheet("设为专题", if (from != null) "勾选要合成一件事的几件事" else "选出这场专题的时间", onDismiss = onDismiss, fixedHeight = true) {
@@ -840,8 +857,8 @@ fun TopicCreateSheet(from: MemoryEvent?, onDismiss: () -> Unit) {
                 }
             }
         } else {
-            app.resound.ui.transcript.RangeEnd("从", rFrom.first, rFrom.second, LocalDate.now().minusDays(30), LocalDate.now()) { d, tm -> rFrom = d to tm }
-            app.resound.ui.transcript.RangeEnd("到", rTo.first, rTo.second, LocalDate.now().minusDays(30), LocalDate.now()) { d, tm -> rTo = d to tm }
+            app.resound.ui.transcript.RangeEnd("从", rFrom.first, rFrom.second, minPickDay, LocalDate.now()) { d, tm -> rFrom = d to tm; rangeEdited = true }
+            app.resound.ui.transcript.RangeEnd("到", rTo.first, rTo.second, minPickDay, LocalDate.now()) { d, tm -> rTo = d to tm; rangeEdited = true }
         }
         val p = preview
         val previewError = p?.error
@@ -868,7 +885,7 @@ fun TopicCreateSheet(from: MemoryEvent?, onDismiss: () -> Unit) {
             scope.launch {
                 val r = runCatching {
                     if (from != null) AppGraph.topics.createFromEvents(picked.toList(), kind, name.trim().ifEmpty { null })
-                    else AppGraph.topics.createFromRange(ms(rFrom), ms(rTo), kind, name.trim().ifEmpty { null })
+                    else AppGraph.topics.createFromRange(effectiveStart, effectiveEnd, kind, name.trim().ifEmpty { null })
                 }.getOrElse { Result.failure(it) }
                 busy = false
                 r.onSuccess { id -> Toast.makeText(context, "已设为专题，正在合成", Toast.LENGTH_SHORT).show(); onDismiss(); TopicUi.openTopic = id }
