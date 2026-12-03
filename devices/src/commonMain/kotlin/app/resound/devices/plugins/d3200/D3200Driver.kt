@@ -243,7 +243,7 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
     }
     override val settings = object : DeviceSettings {
         override suspend fun schema() = buildList {
-            add(SettingItem("filesOnly",SettingKind.Switch,LocalizedText("仅同步录音文件（不作实时麦克风）"),SettingValue.Bool(filesOnly)))
+            add(SettingItem("filesOnly",SettingKind.Switch,LocalizedText("同步录音文件"),SettingValue.Bool(filesOnly)))
             add(SettingItem("autoStart",SettingKind.Switch,LocalizedText("自动开始设备录音"),SettingValue.Bool(session.store.getString("autoStart")=="true")))
             add(SettingItem("autoSync",SettingKind.Switch,LocalizedText("自动补传"),SettingValue.Bool(session.store.getString("autoSync")!="false")))
             if (session.extras is LocalFileNetworkExtras && info.firmware.startsWith("04.92")) {
@@ -262,7 +262,13 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
                 if (!info.firmware.startsWith("04.92")) throw DeviceException(ErrorCode.Unsupported)
                 if (key == "resetFileNetworkTrust") { if (value.value) port.clearPeerTrust();return SettingValue.Bool(false) }
             } else if (key !in setOf("filesOnly","autoStart","autoSync")) throw DeviceException(ErrorCode.BadArgs)
-            session.store.putString(key,value.value.toString()); return value
+            val wasFilesOnly = filesOnly
+            session.store.putString(key,value.value.toString())
+            if (key == "filesOnly" && wasFilesOnly != value.value) {
+                stopped.value = true
+                failures.emit(DeviceException(ErrorCode.Disconnected, "mode changed"))
+            }
+            return value
         }
     }
     private fun coverage(file: String): List<MillisRange> = session.store.getString("coverage:$file")?.split(';')?.mapNotNull { item ->

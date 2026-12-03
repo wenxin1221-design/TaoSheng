@@ -828,18 +828,22 @@ fun TopicCreateSheet(from: MemoryEvent?, initial: TopicImportSeed? = null, onDis
     val seedTo = initial?.let { Instant.ofEpochMilli(it.endAt).atZone(zone).toLocalDateTime().withSecond(0).withNano(0) }
     var rFrom by remember(initial) { mutableStateOf((seedFrom ?: now.minusHours(1)).let { it.toLocalDate() to it.toLocalTime() }) }
     var rTo by remember(initial) { mutableStateOf((seedTo ?: now).let { it.toLocalDate() to it.toLocalTime() }) }
-    var rangeEdited by remember(initial) { mutableStateOf(false) }
+    var fromEdited by remember(initial) { mutableStateOf(false) }
+    var toEdited by remember(initial) { mutableStateOf(false) }
     fun ms(p: Pair<LocalDate, LocalTime>) = p.first.atTime(p.second).atZone(zone).toInstant().toEpochMilli()
-    val effectiveStart = if (initial != null && !rangeEdited) initial.startAt else ms(rFrom)
-    val effectiveEnd = if (initial != null && !rangeEdited) initial.endAt else ms(rTo)
+    val effectiveStart = if (initial != null && !fromEdited) initial.startAt else ms(rFrom)
+    val effectiveEnd = if (initial != null && !toEdited) initial.endAt else ms(rTo)
     val rangeValid = effectiveStart < effectiveEnd
     val minPickDay = minOf(LocalDate.now().minusDays(30), rFrom.first)
+    var previewLoadError by remember(picked, effectiveStart, effectiveEnd) { mutableStateOf<String?>(null) }
     val preview by produceState<app.resound.topic.TopicReplacePreview?>(null, picked, effectiveStart, effectiveEnd) {
-        value = null
-        value = runCatching {
+        value = null; previewLoadError = null
+        val res = runCatching {
             if (from != null) picked.takeIf { it.isNotEmpty() }?.let { AppGraph.topics.previewFromEvents(it.toList()) }
             else if (rangeValid) AppGraph.topics.previewFromRange(effectiveStart, effectiveEnd) else null
-        }.getOrNull()
+        }
+        value = res.getOrNull()
+        previewLoadError = res.exceptionOrNull()?.let { (it as? app.resound.topic.TopicException)?.message ?: it.message ?: "暂时无法预览这段时间" }
     }
     RsSheet("设为专题", if (from != null) "勾选要合成一件事的几件事" else "选出这场专题的时间", onDismiss = onDismiss, fixedHeight = true) {
         if (from != null) RsCard(color = c.fill, padding = PaddingValues(vertical = 4.dp)) {
@@ -857,16 +861,16 @@ fun TopicCreateSheet(from: MemoryEvent?, initial: TopicImportSeed? = null, onDis
                 }
             }
         } else {
-            app.resound.ui.transcript.RangeEnd("从", rFrom.first, rFrom.second, minPickDay, LocalDate.now()) { d, tm -> rFrom = d to tm; rangeEdited = true }
-            app.resound.ui.transcript.RangeEnd("到", rTo.first, rTo.second, minPickDay, LocalDate.now()) { d, tm -> rTo = d to tm; rangeEdited = true }
+            app.resound.ui.transcript.RangeEnd("从", rFrom.first, rFrom.second, minPickDay, LocalDate.now()) { d, tm -> rFrom = d to tm; fromEdited = true }
+            app.resound.ui.transcript.RangeEnd("到", rTo.first, rTo.second, minPickDay, LocalDate.now()) { d, tm -> rTo = d to tm; toEdited = true }
         }
         val p = preview
-        val previewError = p?.error
+        val previewError = p?.error ?: previewLoadError
         Text(when {
             from == null && !rangeValid -> "开始时间要早于结束时间"
             from != null && picked.isEmpty() -> "至少勾一件"
-            p == null -> "正在计算…"
             previewError != null -> previewError
+            p == null -> "正在计算…"
             p.conflict -> "和已有的专题时间重叠了"
             else -> buildString {
                 append("${formatClock(p.startAt)}–${formatClock(p.endAt)}")

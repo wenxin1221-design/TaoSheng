@@ -188,18 +188,49 @@ class D3200DriverTest {
     @Test fun filesOnlyDisablesLiveAudioWhileKeepingFileSync() = runTest {
         val session = Session(); session.fakeLink.recording = false
         val connection = D3200Driver().open(session)
+        val closedErrors = mutableListOf<DeviceException>()
+        val closedJob = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.closed.collect { closedErrors += it }
+        }
         try {
+            val item = connection.settings!!.schema().first { it.key == "filesOnly" }
+            assertEquals("同步录音文件", item.label.zh)
+            assertEquals(SettingValue.Bool(false), item.value)
             assertTrue(Capability.LiveAudio in connection.capabilities)
             assertTrue(connection.live != null)
+
+            // Same-value no-op should not trigger disconnect
+            connection.settings!!.set("filesOnly", SettingValue.Bool(false))
+            testScheduler.runCurrent()
+            assertEquals(0, closedErrors.size)
+
+            // Switching to filesOnly disables live audio, keeps file sync, and signals reconnect
             connection.settings!!.set("filesOnly", SettingValue.Bool(true))
+            testScheduler.runCurrent()
             assertTrue(Capability.LiveAudio !in connection.capabilities)
             assertEquals(null, connection.live)
             assertTrue(Capability.Files in connection.capabilities)
-            assertEquals(1, connection.files!!.list().size)
-            connection.settings!!.set("filesOnly", SettingValue.Bool(false))
-            assertTrue(Capability.LiveAudio in connection.capabilities)
-            assertTrue(connection.live != null)
-        } finally { connection.close() }
+            assertEquals(1, closedErrors.size)
+            assertEquals(ErrorCode.Disconnected, closedErrors.single().code)
+            val entry = connection.files!!.list().single()
+            assertEquals(320, connection.files!!.read(entry, 0).toList().sumOf { it.size })
+        } finally {
+            closedJob.cancel()
+            connection.close()
+        }
+
+        // Reopening with filesOnly persisted starts directly in files-only mode
+        val reopened = D3200Driver().open(session)
+        try {
+            assertTrue(Capability.LiveAudio !in reopened.capabilities)
+            assertEquals(null, reopened.live)
+            assertTrue(Capability.Files in reopened.capabilities)
+            val entry = reopened.files!!.list().single()
+            assertEquals(320, reopened.files!!.read(entry, 0).toList().sumOf { it.size })
+            reopened.settings!!.set("filesOnly", SettingValue.Bool(false))
+            assertTrue(Capability.LiveAudio in reopened.capabilities)
+            assertTrue(reopened.live != null)
+        } finally { reopened.close() }
     }
     @Test fun liveAudioOnLightSerialIsNotConsumedAsAReceipt() = runTest {
         checkSerialAudio(backfill = false)

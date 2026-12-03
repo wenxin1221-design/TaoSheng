@@ -236,6 +236,9 @@ internal class DeviceInputs(
             }
             if (live == null) {
                 if (plugin && !beforeLive) sync.join()
+                val netPhase = fileNetworkStates.value[row.address]?.phase
+                if (netPhase != null && netPhase != LocalFileNetworkPhase.Idle)
+                    throw DeviceException(ErrorCode.Disconnected, "reconnect Bluetooth after fast transfer")
                 return@coroutineScope
             }
             if (plugin && !beforeLive) sync.start()

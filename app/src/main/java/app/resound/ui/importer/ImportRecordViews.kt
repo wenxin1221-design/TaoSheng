@@ -155,7 +155,7 @@ fun ImportRecordSheet(id: Long, onOpenEvent: (MemoryEvent) -> Unit, onDismiss: (
         }
         if (r.segmentIds.isNotEmpty()) ActionButton("导出录音", ActionKind.Secondary) { exporting = true }
         if (AppGraph.isTopicsReady && r.segmentIds.isNotEmpty() && r.endAt > r.startAt) {
-            ActionButton("转为专题", ActionKind.Secondary, enabled = r.status != ImportRecordStatus.Transcribing) {
+            ActionButton("转为专题", ActionKind.Secondary, enabled = r.status != ImportRecordStatus.Transcribing && lines.isNotEmpty()) {
                 val defaultKind = when (r.kind) {
                     ImportKind.Meeting -> app.resound.topic.TopicKind.Meeting
                     ImportKind.Training -> app.resound.topic.TopicKind.Training
