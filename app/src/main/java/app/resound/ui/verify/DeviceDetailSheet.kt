@@ -69,6 +69,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
     var notice by remember { mutableStateOf<String?>(null) }
     var confirmForget by remember { mutableStateOf(false) }
     var selectableFiles by remember { mutableStateOf<List<RecordingFile>?>(null) }
+    var fileStatuses by remember { mutableStateOf<Map<String, app.resound.devices.OfflineFileStatus>>(emptyMap()) }
     var selectedFiles by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingOff by remember { mutableStateOf<LightMode?>(null) }
     var disabled by remember { mutableStateOf(inputs?.disabledReason(d.address)) }
@@ -107,6 +108,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
     fun saveSetting(item: SettingItem, value: SettingValue) = run("正在保存…") { conn ->
         val actual = conn.settings?.set(item.key,value) ?: throw DeviceException(ErrorCode.Unsupported)
         live = live?.copy(settings = live!!.settings.map { if(it.key == item.key) it.copy(value = actual) else it })
+        if (item.key == "filesOnly") inputs?.restartActiveIfNeeded(d.address)
     }
     var pendingWifi by remember { mutableStateOf<Pair<SettingItem,SettingValue>?>(null) }
     val wifiPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -223,9 +225,11 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                     run("正在读取文件列表…") { conn ->
                         conn.controls.refresh()
                         if (conn.status.value.recording != RecordingState.Stopped) throw DeviceException(ErrorCode.StateConflict)
-                        selectedFiles = emptySet()
-                        selectableFiles = conn.files?.list()?.sortedByDescending { it.start.epochMillis }
+                        val listed = conn.files?.list()?.sortedByDescending { it.start.epochMillis }
                             ?: throw DeviceException(ErrorCode.Unsupported)
+                        fileStatuses = inputs?.offlineFileStatuses(d.address, listed).orEmpty()
+                        selectedFiles = emptySet()
+                        selectableFiles = listed
                     }
                 }
                 ActionButton(if (manual?.running == true) "正在检查…" else "立即检查离线录音", ActionKind.Secondary, enabled = busy == null && manual?.running != true) {
@@ -291,19 +295,38 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
         }
     }
     selectableFiles?.let { files ->
+        val importedCount = files.count { fileStatuses[it.id]?.importState == app.resound.devices.OfflineImportState.Imported }
         AlertDialog(onDismissRequest = { selectableFiles = null },title = { Text("选择离线录音") },
             text = {
-                Column {
-                    Text("只补传勾选的已保存文件，其余历史队列保留。已选 ${selectedFiles.size} 条。")
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("只补传勾选的已保存文件，其余历史队列保留。共 ${files.size} 条（已导入 $importedCount 条），已选 ${selectedFiles.size} 条。")
                     if (selectedFiles.sumOf { it.encodeToByteArray().size } > 6000) Text("本次选择较多，请分批补传。")
                     LazyColumn(Modifier.heightIn(max = 380.dp)) {
                         items(files,key = { it.id }) { file ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            val st = fileStatuses[file.id]
+                            val statusText = when (st?.importState) {
+                                app.resound.devices.OfflineImportState.Imported -> "已导入 · 涵盖 100%"
+                                app.resound.devices.OfflineImportState.Partial -> buildString {
+                                    if (st.coveredPercent > 0) append("部分导入 · 涵盖 ${st.coveredPercent}%")
+                                    else append("未导入")
+                                    if (st.cachedPercent > 0) append(" · 已缓存 ${st.cachedPercent}%")
+                                }
+                                app.resound.devices.OfflineImportState.NotImported, null -> "未导入 · 涵盖 0%"
+                            }
+                            val statusColor = when (st?.importState) {
+                                app.resound.devices.OfflineImportState.Imported -> c.good
+                                app.resound.devices.OfflineImportState.Partial -> c.warning
+                                else -> c.textTertiary
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
                                 Checkbox(checked = file.id in selectedFiles,onCheckedChange = { checked ->
                                     selectedFiles = if(checked) selectedFiles+file.id else selectedFiles-file.id
                                 })
-                                val started = file.start.epochMillis?.let { android.text.format.DateFormat.format("MM-dd HH:mm",it) } ?: "时间未知"
-                                Text("$started · ${(file.durationMillis ?: 0)/1000} 秒 · ${formatBytes(file.bytes ?: 0)}")
+                                Column(Modifier.weight(1f)) {
+                                    val started = file.start.epochMillis?.let { android.text.format.DateFormat.format("MM-dd HH:mm",it) } ?: "时间未知"
+                                    Text("$started · ${(file.durationMillis ?: 0)/1000} 秒 · ${formatBytes(file.bytes ?: 0)}", style = RsType.subhead, color = c.text)
+                                    Text(statusText, style = RsType.caption, color = statusColor)
+                                }
                             }
                         }
                     }

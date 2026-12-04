@@ -161,12 +161,16 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
         val key = crypto.publicKey()
         crypto.handshake(ask(D3200Protocol.frame(0x2e, 1, key), 0x2e01))
         if (session.store.getString("wifiPendingClose") == "true") {
-            ask(D3200Protocol.frame(0x1a,2),0x1a02)
-            session.store.putString("wifiPendingClose",null)
+            try { ask(D3200Protocol.frame(0x1a,2),0x1a02) }
+            catch (e: CancellationException) { throw e }
+            catch (_: DeviceException) { }
+            finally { session.store.putString("wifiPendingClose",null) }
         }
         val light = session.store.getString("light")?.toIntOrNull()
         if (light != null && light != 0 && info.firmware.startsWith("04.92") && session.extras.classicSerial != null) {
-            controls.setLight(light)
+            try { controls.setLight(light) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
         }
         session.schedule("status",30_000) {
             if (operations.tryLock()) {
@@ -264,10 +268,7 @@ internal class D3200Connection(private val session: DriverSession, platformIdent
             } else if (key !in setOf("filesOnly","autoStart","autoSync")) throw DeviceException(ErrorCode.BadArgs)
             val wasFilesOnly = filesOnly
             session.store.putString(key,value.value.toString())
-            if (key == "filesOnly" && wasFilesOnly != value.value) {
-                stopped.value = true
-                failures.emit(DeviceException(ErrorCode.Disconnected, "mode changed"))
-            }
+            if (key == "filesOnly" && wasFilesOnly != value.value) stopped.value = true
             return value
         }
     }

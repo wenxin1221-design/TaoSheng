@@ -53,6 +53,7 @@ internal class DeviceInputs(
     val archives: DeviceArchiveRepository? = null,
     private val scheduleManual: ((String,Set<String>?) -> Unit)? = null,
     private val cancelManual: (String) -> Unit = {},
+    private val fileSyncRows: suspend (String) -> List<DeviceTransfer> = { emptyList() },
 ) : Devices {
     private val savedLock = Mutex()
     private val remembered = MutableStateFlow(store.read())
@@ -90,6 +91,7 @@ internal class DeviceInputs(
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     private val selected = MutableStateFlow<String?>(null)
     private val active = MutableStateFlow(false)
+    private val activeRestart = MutableStateFlow(0)
     private val stream = MutableStateFlow<Feed?>(null)
     private val scanJob = MutableStateFlow<Job?>(null)
     private val pairing = MutableStateFlow<Map<String, Job>>(emptyMap())
@@ -117,7 +119,7 @@ internal class DeviceInputs(
             }
         }
         scope.launch {
-            combine(selected, active, remembered, cards.cards) { key, recording, rows, installed ->
+            combine(selected, active, remembered, cards.cards, activeRestart) { key, recording, rows, installed, _ ->
                 val row = rows.find { deviceKey(it.address) == key }
                 val enabled = installed.filter { it.enabled }
                 if (recording && row != null && (registered.any { it.driver.meta.id == row.cardId } || enabled.any { it.card.id == row.cardId && it.card.audio != null }))
@@ -301,7 +303,8 @@ internal class DeviceInputs(
                 device.disabledReason != null -> "设备驱动已停用"
                 device.connection == ConnectionState.Connecting -> null
                 device.lastError == ErrorCode.PermissionDenied -> "缺少蓝牙连接权限"
-                device.lastError != null -> old.lastError ?: "设备连接失败"
+                device.lastError != null -> "设备连接失败"
+                device.connection == ConnectionState.Connected || device.connection == ConnectionState.Backfilling -> null
                 else -> old.lastError
             })
         }
@@ -400,6 +403,7 @@ internal class DeviceInputs(
                     }
                 },toolbox,clock,extrasFor(address,id),this)
                 var observer: Job? = null
+                var succeeded = false
                 try {
                     hub.select(Advertisement(address,row.name,emptySet(),emptyMap(),null),id)
                     observer = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -414,15 +418,29 @@ internal class DeviceInputs(
                         }
                     }
                     hub.connect(address)
-                    use(hub)
+                    val result = use(hub)
+                    succeeded = true
+                    result
                 } finally { withContext(NonCancellable) {
                     observer?.cancelAndJoin(); hub.close()
                     hubStates.update { it - address }
-                    update(address) { it.copy(status = DeviceStatus.Disconnected) }
+                    update(address) {
+                        if (succeeded) it.copy(status = DeviceStatus.Disconnected, lastError = null)
+                        else it.copy(status = DeviceStatus.Disconnected)
+                    }
                 } }
             }
             } finally { mutex.unlock() }
         }
+    }
+
+    /** 查询离线录音列表的本地导入状态与涵盖进度（结合实时收音覆盖与离线同步记录）。 */
+    suspend fun offlineFileStatuses(address: String, files: List<RecordingFile>): Map<String, OfflineFileStatus> =
+        computeOfflineFileStatuses(files, runCatching { fileSyncRows(address) }.getOrDefault(emptyList()))
+
+    /** 如果当前设备正处于活跃连接中，触发一次受控重连以应用新模式（如切换“同步录音文件”）。 */
+    fun restartActiveIfNeeded(address: String) {
+        if (runningHub.value?.handle == address) activeRestart.update { it + 1 }
     }
 
     /** 手动补传由应用持有；关闭详情不取消，暂停则等待连接清理并保留续传记录。 */

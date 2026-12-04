@@ -184,4 +184,56 @@ class DeviceInputs143Test {
         assertEquals(MillisRange(2020,2980),coveredFromSavedAudio(5000,1000,10000,10040,11010,12020,20))
         assertNull(coveredFromSavedAudio(5000,0,10000,10100,10010,10080,20))
     }
+    @Test fun secondWithDeviceReadSucceedsAndClearsStaleConnectionError() = runBlocking {
+        val address = "AA:BB:CC:DD:EE:22"
+        val row = RememberedDevice(address, "test-driver", "test")
+        val store = object : PairedDeviceStore {
+            override fun read() = listOf(row)
+            override fun write(devices: List<RememberedDevice>) {}
+        }
+        val cards = object : DeviceCards {
+            override val cards = MutableStateFlow<List<InstalledCard>>(emptyList())
+            override fun parse(json: String): Result<DeviceCard> = Result.failure(UnsupportedOperationException())
+            override fun setEnabled(cardId: String, enabled: Boolean) {}
+        }
+        val transport = DeviceCard("test-driver", "test", 1, "0", CardStatus.Trial, Transport.Ble, CardMatch())
+        val driver = Driver(Live())
+        val job = SupervisorJob(); val worker = CoroutineScope(coroutineContext + job)
+        var attempts = 0
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("driver-second-read-test", Context.MODE_PRIVATE).apply { edit().clear().commit() }
+        val repository = AndroidHubRepository(prefs)
+        val inputs = DeviceInputs(cards, store, repository, { _, _ ->
+            attempts++
+            if (attempts == 2) throw DeviceException(ErrorCode.Disconnected, "transient failure")
+            object : HubLink, GattLink {
+                override val gatt get() = this
+                override val disconnected = MutableSharedFlow<DeviceException>()
+                override fun maxWriteLength(withResponse: Boolean) = 200
+                override suspend fun read(service: String, characteristic: String) = byteArrayOf()
+                override suspend fun write(service: String, characteristic: String, bytes: ByteArray, withResponse: Boolean) {}
+                override fun notifications(service: String, characteristic: String) = emptyFlow<ByteArray>()
+                override suspend fun close() {}
+            }
+        }, object : Toolbox {
+            override val crypto: CryptoPort get() = error("unused")
+            override fun opusDecoder(sampleRate: Int, channels: Int): OpusDecoder = error("unused")
+        }, object : ClockPort {
+            override fun nowEpochMillis() = System.currentTimeMillis()
+            override fun monotonicMillis() = System.nanoTime() / 1_000_000
+            override fun zoneOffsetMinutes() = 0
+        }, object : PlatformExtras {}, { emptyFlow() }, { _, _ -> },
+            { DeviceIdentity(DeviceId("test-identity"), IdScope.PlatformLocal) }, worker,
+            registered = listOf(RegisteredDriver(driver, transport)))
+        try {
+            // 1st read succeeds (attempts=1)
+            inputs.withDevice(address) { it.controls.refresh() }
+            assertNull(inputs.devices.value.single().lastError)
+
+            // 2nd read: attempt=2 fails transiently, attempt=3 succeeds inside DeviceHub; stale error must be cleared!
+            inputs.withDevice(address) { it.controls.refresh() }
+            assertEquals(2, driver.refreshes)
+            assertNull(inputs.devices.value.single().lastError)
+        } finally { job.cancelAndJoin() }
+    }
 }

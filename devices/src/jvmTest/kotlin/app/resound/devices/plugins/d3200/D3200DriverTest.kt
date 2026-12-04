@@ -63,6 +63,7 @@ class D3200DriverTest {
                 0x1b0e -> notifications.emit(reply(command,if(savedExists) byteArrayOf(1,0)+D3200Protocol.le32(file)+D3200Protocol.le32(file+1)+D3200Protocol.le32(40)+ByteArray(8) else ByteArray(10)))
                 0x1a10 -> { deletes++;savedExists=false;notifications.emit(reply(command,byteArrayOf())) }
                 0x1a05 -> notifications.emit(reply(command,byteArrayOf(1,4,168.toByte(),192.toByte(),0xbb.toByte(),1)))
+                0x1a02 -> notifications.emit(reply(command, byteArrayOf()).also { it[4] = 0 })
                 0x1a0f -> notifications.emit(reply(command,byteArrayOf()))
                 0x1882 -> {
                     recording = D3200Protocol.payload(bytes).single().toInt() == 1
@@ -188,10 +189,6 @@ class D3200DriverTest {
     @Test fun filesOnlyDisablesLiveAudioWhileKeepingFileSync() = runTest {
         val session = Session(); session.fakeLink.recording = false
         val connection = D3200Driver().open(session)
-        val closedErrors = mutableListOf<DeviceException>()
-        val closedJob = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            connection.closed.collect { closedErrors += it }
-        }
         try {
             val item = connection.settings!!.schema().first { it.key == "filesOnly" }
             assertEquals("同步录音文件", item.label.zh)
@@ -199,23 +196,14 @@ class D3200DriverTest {
             assertTrue(Capability.LiveAudio in connection.capabilities)
             assertTrue(connection.live != null)
 
-            // Same-value no-op should not trigger disconnect
-            connection.settings!!.set("filesOnly", SettingValue.Bool(false))
-            testScheduler.runCurrent()
-            assertEquals(0, closedErrors.size)
-
-            // Switching to filesOnly disables live audio, keeps file sync, and signals reconnect
+            // Switching to filesOnly disables live audio, keeps file sync, and does not break management session
             connection.settings!!.set("filesOnly", SettingValue.Bool(true))
-            testScheduler.runCurrent()
             assertTrue(Capability.LiveAudio !in connection.capabilities)
             assertEquals(null, connection.live)
             assertTrue(Capability.Files in connection.capabilities)
-            assertEquals(1, closedErrors.size)
-            assertEquals(ErrorCode.Disconnected, closedErrors.single().code)
             val entry = connection.files!!.list().single()
             assertEquals(320, connection.files!!.read(entry, 0).toList().sumOf { it.size })
         } finally {
-            closedJob.cancel()
             connection.close()
         }
 
@@ -231,6 +219,21 @@ class D3200DriverTest {
             assertTrue(Capability.LiveAudio in reopened.capabilities)
             assertTrue(reopened.live != null)
         } finally { reopened.close() }
+    }
+    @Test fun staleWifiPendingCloseOrLightFailureDoesNotBreakReconnect() = runTest {
+        val serial = object : ClassicSerialPort {
+            override suspend fun open(serviceUuid: String): SerialChannel =
+                throw DeviceException(ErrorCode.Disconnected, "SPP unavailable")
+        }
+        val session = Session(serial = serial)
+        session.store.putString("wifiPendingClose", "true")
+        session.store.putString("light", "1")
+        // Device rejects 0x1a02 with VendorError when Wi-Fi is already closed, and SPP fails.
+        val connection = D3200Driver().open(session)
+        try {
+            assertEquals(null, session.store.getString("wifiPendingClose"))
+            assertEquals(80, connection.status.value.batteries.first().percent)
+        } finally { connection.close() }
     }
     @Test fun liveAudioOnLightSerialIsNotConsumedAsAReceipt() = runTest {
         checkSerialAudio(backfill = false)

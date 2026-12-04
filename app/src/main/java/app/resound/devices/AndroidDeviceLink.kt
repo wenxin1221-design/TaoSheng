@@ -172,22 +172,31 @@ internal class AndroidDeviceLink private constructor() : LinkedDevice {
     companion object {
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         suspend fun connect(context: Context, device: BluetoothDevice, card: DeviceCard): AndroidDeviceLink = connect(context, device, card.link.mtu)
-        suspend fun connect(context: Context, device: BluetoothDevice, mtuPreference: Int?): AndroidDeviceLink = withContext(Dispatchers.Main.immediate) {
-            val link = AndroidDeviceLink()
-            try {
-                link.gatt = device.connectGatt(context.applicationContext, false, link.callback, BluetoothDevice.TRANSPORT_LE,
-                    BluetoothDevice.PHY_LE_1M_MASK, link.handler) ?: error("无法创建蓝牙连接")
-                withTimeout(15_000) { link.connected.await() }
-                link.serial {
-                    mtuPreference?.let { size -> link.operation("mtu") { it.requestMtu(size) } }
-                    link.operation("services") { it.discoverServices() }
+        suspend fun connect(context: Context, device: BluetoothDevice, mtuPreference: Int?): AndroidDeviceLink {
+            var lastError: Exception? = null
+            repeat(2) { attempt ->
+                val link = AndroidDeviceLink()
+                try {
+                    withContext(Dispatchers.Main.immediate) {
+                        link.gatt = device.connectGatt(context.applicationContext, false, link.callback, BluetoothDevice.TRANSPORT_LE,
+                            BluetoothDevice.PHY_LE_1M_MASK, link.handler) ?: error("无法创建蓝牙连接")
+                        withTimeout(15_000) { link.connected.await() }
+                        link.serial {
+                            mtuPreference?.let { size -> link.operation("mtu") { it.requestMtu(size) } }
+                            link.operation("services") { it.discoverServices() }
+                        }
+                    }
+                    return link
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) { link.disconnect() }
+                    throw e
+                } catch (e: Exception) {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) { link.disconnect() }
+                    lastError = if (e is TimeoutCancellationException) AudioSourceException(AudioSourceException.Reason.Disconnected, "蓝牙连接超时") else e
+                    if (attempt == 0) delay(500)
                 }
-                link
-            } catch (e: Exception) {
-                link.disconnect()
-                if (e is TimeoutCancellationException) throw AudioSourceException(AudioSourceException.Reason.Disconnected, "蓝牙连接超时")
-                throw e
             }
+            throw lastError!!
         }
     }
 }
