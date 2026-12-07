@@ -15,4 +15,6 @@ interface DeviceSyncStore {
     @Query("SELECT * FROM device_transfers WHERE device = :device")
     suspend fun rows(device: String): List<DeviceTransfer>
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun save(row: DeviceTransfer)
+    @Query("UPDATE device_transfers SET device = :newDevice WHERE device = :oldDevice")
+    suspend fun migrateDevice(oldDevice: String, newDevice: String)
 }

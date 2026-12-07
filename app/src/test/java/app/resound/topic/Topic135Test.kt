@@ -548,4 +548,37 @@ class Topic135Test {
         assertEquals(3, calls); assertEquals("Done", db.topics().get(id)!!.row.status)
         assertEquals(40, db.memory().eventLines(db.topics().get(id)!!.row.eventId!!).first().size)
     }
+
+    @Test fun retryFailedBlocksClearsStaleFailedProgressImmediatelyWhileKeepingDoneBlocks() = runBlocking {
+        val checkpoints = MemoryTopicCheckpoints()
+        repo = RoomTopicRepository(db, scope, { time }, { "Asia/Shanghai" }, checkpoints = checkpoints)
+        val start = time
+        val id = repo.start(TopicKind.Meeting, "部分失败测试", null).topicId!!
+        repeat(16) { n -> line(n + 1L, start + n * 450_000L, "第${n}段讨论。" + "会议内容".repeat(80)) }
+        time += 2 * 3600_000L; repo.end()
+        var fail = true
+        val gen = generator { system, user ->
+            if (fail && user.contains("第4段讨论") && system.contains("必须恰好输出一张")) throw LlmException(LlmError.Network)
+            if (fail && user.contains("按时间合成以下分块结果")) throw LlmException(LlmError.Network)
+            if (system.contains("必须恰好输出一张")) cardReply() else digestReply(user)
+        }
+        TopicEngine(db, repo, gen, now = { time }, checkpoints = checkpoints).run()
+        val beforeRetry = checkpoints.read(id)!!.progress
+        assertTrue(beforeRetry.blocksFailed > 0)
+        assertTrue(beforeRetry.blocksDone > 0)
+
+        fail = false
+        repo.retryFailedBlocks(id)
+        val afterRetry = checkpoints.read(id)!!.progress
+        assertEquals("Ended", db.topics().get(id)!!.row.status)
+        assertEquals(0, afterRetry.blocksFailed)
+        assertEquals(beforeRetry.blocksDone, afterRetry.blocksDone)
+        assertEquals("准备继续整理", afterRetry.phase)
+        assertTrue(afterRetry.blockNotes.none { it.state == app.resound.topic.core.TopicBlockState.Failed })
+        assertNull(afterRetry.error)
+
+        TopicEngine(db, repo, gen, now = { time }, checkpoints = checkpoints).run()
+        assertEquals("Done", db.topics().get(id)!!.row.status)
+        assertEquals(0, checkpoints.read(id)!!.progress.blocksFailed)
+    }
 }

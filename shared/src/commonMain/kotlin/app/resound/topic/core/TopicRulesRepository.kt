@@ -311,12 +311,21 @@ class TopicRulesRepository(
             val revision = g.row.revision + 1
             dao.update(g.row.copy(status = "Ended", revision = revision, error = null))
             val old = checkpoints.read(topicId)?.takeIf { it.format == 3 } ?: TopicCheckpoint(format = 3)
+            val updatedBlocks = old.blocks.mapValues { (_, block) ->
+                if (!skipWaiting && block.state in setOf(TopicBlockState.Failed, TopicBlockState.Skipped))
+                    block.copy(state = TopicBlockState.Waiting, error = null) else block
+            }
+            val updatedNotes = old.progress.blockNotes.map { note ->
+                if (!skipWaiting && note.state in setOf(TopicBlockState.Failed, TopicBlockState.Skipped))
+                    note.copy(state = TopicBlockState.Waiting, reason = null) else note
+            }
+            val nextFailed = if (!skipWaiting) updatedNotes.count { it.state == TopicBlockState.Failed } else old.progress.blocksFailed
+            val nextPhase = if (!skipWaiting && (old.progress.blocksFailed > 0 || old.progress.error != null)) "准备继续整理" else old.progress.phase
             checkpoints.write(topicId, old.copy(revision = revision, skipWaiting = skipWaiting,
                 generationStartedAt = null, endedAt = now(),
-                blocks = old.blocks.mapValues { (_, block) ->
-                    if (!skipWaiting && block.state in setOf(TopicBlockState.Failed, TopicBlockState.Skipped))
-                        block.copy(state = TopicBlockState.Waiting, error = null) else block
-                }, progress = old.progress.copy(error = null, stalledReason = null, lastProgressAt = now(), finished = false)))
+                blocks = updatedBlocks,
+                progress = old.progress.copy(phase = nextPhase, blocksFailed = nextFailed, blockNotes = updatedNotes,
+                    error = null, stalledReason = null, lastProgressAt = now(), finished = false)))
         }
         onEnded(topicId)
     }

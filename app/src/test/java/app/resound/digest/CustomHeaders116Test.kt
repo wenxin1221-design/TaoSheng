@@ -17,6 +17,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -231,5 +232,25 @@ class CustomHeaders116Test {
             assertFalse(crashes.dump().contains("private-value"))
             assertTrue(ShadowLog.getLogs().none { it.msg.contains("private-value") || it.throwable?.toString()?.contains("private-value") == true })
         }
+    }
+
+    @Test fun geminiTemplateEndpointAndRequestOptionsWorkWithoutTemperature() {
+        val templates = AndroidLlmProviders.parseTemplates(context.assets.open("llm-providers.json").bufferedReader().use { it.readText() })
+        val gemini = templates.first { it.id == "gemini" }
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/openai", gemini.baseUrl)
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"), gemini.models)
+        assertEquals(listOf(gemini.baseUrl), app.resound.net.EndpointRules.bases(gemini.baseUrl, "/v1beta/openai"))
+
+        val liteBody = JSONObject().put("temperature", 0.2).put("max_tokens", 8192)
+        applyLlmOptions(LlmPreset("g", gemini.name, gemini.baseUrl, "gemini-3.5-flash-lite"), liteBody, thinking = false)
+        assertFalse(liteBody.has("temperature"))
+        assertEquals("minimal", liteBody.getString("reasoning_effort"))
+        assertEquals(16_384, liteBody.getInt("max_tokens"))
+
+        val hBody = JSONObject().put("temperature", 0.2).put("max_tokens", 4096).put("stream", true)
+        applyLlmOptions(LlmPreset("g", gemini.name, gemini.baseUrl, "gemini-4-hydrogen"), hBody, thinking = false)
+        assertFalse(hBody.has("temperature"))
+        assertEquals("low", hBody.getString("reasoning_effort"))
+        assertEquals(16_384, hBody.getInt("max_tokens"))
     }
 }

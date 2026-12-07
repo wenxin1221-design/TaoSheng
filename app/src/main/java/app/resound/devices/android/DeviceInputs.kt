@@ -16,16 +16,19 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.selects.select
 
-/** 原配置行及字段不变；配对配置和中枢选择各司其职。 */
+/** 原配置行及字段不变；新增稳定硬件标识与自定义名称标记以兼容 BLE 地址轮换。 */
 internal data class RememberedDevice(val address: String, val cardId: String, val name: String,
-    val gapStart: Long? = null, val clockOffset: Long? = null)
+    val gapStart: Long? = null, val clockOffset: Long? = null,
+    val hardwareId: String? = null, val customName: Boolean = false)
+internal data class DeviceRebind(val oldAddress: String, val newAddress: String, val name: String)
 internal interface PairedDeviceStore {
     fun read(): List<RememberedDevice>
     fun write(devices: List<RememberedDevice>)
 }
 
 /** 注册表由装配层提供；卡片只为旧蓝牙连接工厂提供链路参数。 */
-internal data class RegisteredDriver(val driver: DeviceDriver, val transport: DeviceCard)
+internal data class RegisteredDriver(val driver: DeviceDriver, val transport: DeviceCard,
+    val hardwareId: (Advertisement) -> String? = { null })
 internal data class ManualSyncState(val running: Boolean, val pausing: Boolean = false, val message: String? = null,
                                     val errorCode: ErrorCode? = null)
 
@@ -54,9 +57,13 @@ internal class DeviceInputs(
     private val scheduleManual: ((String,Set<String>?) -> Unit)? = null,
     private val cancelManual: (String) -> Unit = {},
     private val fileSyncRows: suspend (String) -> List<DeviceTransfer> = { emptyList() },
+    private val onHandleMigrated: suspend (String, String) -> Unit = { _, _ -> },
 ) : Devices {
     private val savedLock = Mutex()
-    private val remembered = MutableStateFlow(store.read())
+    private val remembered = MutableStateFlow(loadRememberedWithHardwareId(store, repository))
+    private val discoveredHardwareIds = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val rebindEvents = MutableSharedFlow<DeviceRebind>(extraBufferCapacity = 16)
+    val rebinds = rebindEvents.asSharedFlow()
     private val cachedStatus = MutableStateFlow(remembered.value.mapNotNull { row ->
         if (registered.none { it.driver.meta.id == row.cardId }) return@mapNotNull null
         val selection = repository.selections().firstOrNull { it.platformHandle == row.address && it.driverId == row.cardId }
@@ -175,6 +182,10 @@ internal class DeviceInputs(
                 repository.store(driverId, key).apply {
                     putString("platformHandle", row.address)
                     putString("platformIdentity", identity(row.address).id.value)
+                }
+                val classic = repository.store(driverId, key).getString("classicAddress")
+                if (classic != null && row.hardwareId != classic) {
+                    scope.launch { saveRow(row.address) { it.copy(hardwareId = classic) } }
                 }
             }
             hub.connect(row.address)
@@ -420,6 +431,12 @@ internal class DeviceInputs(
                     hub.connect(address)
                     val result = use(hub)
                     succeeded = true
+                    if (registration != null) {
+                        val selection = repository.selections().firstOrNull { it.platformHandle == address && it.driverId == id }
+                        val key = selection?.deviceId?.let { "id:${it.value}" } ?: "handle:$address"
+                        val classic = repository.store(id, key).getString("classicAddress")
+                        if (classic != null) saveRow(address) { if (it.hardwareId == classic) it else it.copy(hardwareId = classic) }
+                    }
                     result
                 } finally { withContext(NonCancellable) {
                     observer?.cancelAndJoin(); hub.close()
@@ -618,6 +635,16 @@ internal class DeviceInputs(
                         val id = match?.card?.id ?: requireNotNull(plugin).driver.meta.id
                         val name = match?.card?.name ?: requireNotNull(plugin).driver.meta.name.zh
                         val trial = match?.card?.status == CardStatus.Trial || plugin?.driver?.meta?.stability == Stability.Trial
+                        val hwId = plugin?.hardwareId?.invoke(ad)
+                        if (hwId != null) discoveredHardwareIds.update { it + (ad.platformHandle to hwId) }
+                        val existing = if (hwId != null) remembered.value.firstOrNull { it.cardId == id && it.hardwareId == hwId } else null
+                        if (existing != null && existing.address != ad.platformHandle &&
+                            remembered.value.none { it.address == ad.platformHandle } &&
+                            runningHub.value?.handle != existing.address &&
+                            syncTasks.value[existing.address]?.state?.running != true) {
+                            scope.launch { rebindRotatedAddress(existing.address, ad.platformHandle, hwId, ad.name) }
+                            return@collect
+                        }
                         val device = FoundDevice(ad.platformHandle, ad.name?.takeIf { it.isNotBlank() } ?: name, id, trial, ad.rssi)
                         discoveries.update { rows ->
                             if (rows.any { it.address == device.address }) rows.map { if (it.address == device.address) device else it }
@@ -636,6 +663,51 @@ internal class DeviceInputs(
         scanJob.value = job; job.start()
     }
     override fun stopScan() { scanJob.getAndUpdate { null }?.cancel() }
+    fun isKnownFound(device: FoundDevice): Boolean {
+        val hwId = discoveredHardwareIds.value[device.address]
+        return remembered.value.any { it.address == device.address || (hwId != null && it.cardId == device.cardId && it.hardwareId == hwId) }
+    }
+    fun rename(address: String, newName: String) {
+        val clean = newName.trim().take(40)
+        if (clean.isEmpty()) return
+        scope.launch {
+            var rebound: DeviceRebind? = null
+            savedLock.withLock {
+                if (remembered.value.none { it.address == address }) return@withLock
+                val next = remembered.value.map { if (it.address == address) it.copy(name = clean, customName = true) else it }
+                store.write(next); remembered.value = next
+                update(address) { it.copy(name = clean) }
+                rebound = DeviceRebind(address, address, clean)
+            }
+            rebound?.let { rebindEvents.emit(it) }
+        }
+    }
+    internal suspend fun rebindRotatedAddress(oldAddress: String, newAddress: String, hardwareId: String?, advertisedName: String? = null): Boolean {
+        if (oldAddress == newAddress) return false
+        var migratedRow: RememberedDevice? = null
+        savedLock.withLock {
+            if (runningHub.value?.handle == oldAddress || syncTasks.value[oldAddress]?.state?.running == true) return false
+            val oldRow = remembered.value.firstOrNull { it.address == oldAddress } ?: return false
+            if (remembered.value.any { it.address == newAddress }) return false
+            val keptName = if (oldRow.customName || oldRow.name.isNotBlank()) oldRow.name
+                else advertisedName?.takeIf { it.isNotBlank() } ?: oldRow.name
+            val updatedRow = oldRow.copy(address = newAddress, name = keptName, hardwareId = hardwareId ?: oldRow.hardwareId)
+            val next = remembered.value.map { if (it.address == oldAddress) updatedRow else it }
+            store.write(next); remembered.value = next
+            cachedStatus.update { map -> map[oldAddress]?.let { map - oldAddress + (newAddress to it) } ?: map }
+            experience.update { map -> map[oldAddress]?.let { map - oldAddress + (newAddress to it) } ?: map }
+            states.update { list -> list.map { if (it.address == oldAddress) updatedRow.state().copy(status = it.status, battery = it.battery, lastError = null) else it } }
+            discoveries.update { list -> list.filterNot { it.address == newAddress || it.address == oldAddress } }
+            if (selected.value == deviceKey(oldAddress)) selected.value = deviceKey(newAddress)
+            migratedRow = updatedRow
+        }
+        val row = migratedRow ?: return false
+        runCatching { onHandleMigrated(oldAddress, newAddress) }.onFailure {
+            FailureNotes.record("devices/android/DeviceInputs.kt:rebind", it)
+        }
+        rebindEvents.emit(DeviceRebind(oldAddress, newAddress, row.name))
+        return true
+    }
     override fun pair(device: FoundDevice) {
         val card = cards.cards.value.find { it.enabled && it.card.id == device.cardId }?.card
             ?: registered.firstOrNull { it.driver.meta.id == device.cardId }?.transport ?: return
@@ -643,13 +715,24 @@ internal class DeviceInputs(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 bond(device.address, card.link.bond)
+                val hwId = discoveredHardwareIds.value[device.address]
+                val existingSameHw = if (hwId != null) remembered.value.firstOrNull { it.cardId == card.id && it.hardwareId == hwId } else null
+                if (existingSameHw != null && existingSameHw.address != device.address &&
+                    rebindRotatedAddress(existingSameHw.address, device.address, hwId, device.name)) {
+                    error.value = null
+                    return@launch
+                }
                 savedLock.withLock {
                     currentCoroutineContext().ensureActive()
                     if (!available(card.id, cards.cards.value)) return@withLock
-                    val row = RememberedDevice(device.address, card.id, device.name)
+                    val prior = remembered.value.firstOrNull { it.address == device.address }
+                    val row = RememberedDevice(device.address, card.id,
+                        if (prior?.customName == true) prior.name else device.name,
+                        prior?.gapStart, prior?.clockOffset, hwId ?: prior?.hardwareId, prior?.customName == true)
                     val next = remembered.value.filterNot { it.address == row.address } + row
                     store.write(next); remembered.value = next
                     states.update { it.filterNot { old -> old.address == row.address } + row.state() }
+                    discoveries.update { it.filterNot { d -> d.address == device.address } }
                     error.value = null
                 }
             } catch (e: CancellationException) { throw e }
@@ -675,7 +758,24 @@ internal class DeviceInputs(
             connectionLock(address).withLock { repository.forget(address) }
         }
     }
-    companion object { fun deviceKey(address: String) = "CardDevice:$address" }
+    companion object {
+        fun deviceKey(address: String) = "CardDevice:$address"
+        private fun loadRememberedWithHardwareId(store: PairedDeviceStore, repository: HubRepository): List<RememberedDevice> {
+            val rows = store.read()
+            val selections = repository.selections()
+            var changed = false
+            val enriched = rows.map { row ->
+                if (row.hardwareId != null) row else {
+                    val sel = selections.firstOrNull { it.platformHandle == row.address && it.driverId == row.cardId }
+                    val key = sel?.deviceId?.let { "id:${it.value}" } ?: "handle:${row.address}"
+                    val hw = sel?.let { repository.store(it.driverId, key).getString("classicAddress") }
+                    if (hw != null) { changed = true; row.copy(hardwareId = hw) } else row
+                }
+            }
+            if (changed) runCatching { store.write(enriched) }
+            return enriched
+        }
+    }
 
     /** 有界广播加独立结束信号：迟来的收集器也能收到断开，取消收集不会关闭后台连接。 */
     private class Feed(val key: String) {

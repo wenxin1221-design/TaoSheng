@@ -65,10 +65,12 @@ class Device119Test {
     private fun inputs(cards: DeviceCards, store: Store, radio: Radio, worker: CoroutineScope,
         now: () -> Long = { System.currentTimeMillis() },
         elapsed: () -> Long = { System.nanoTime() / 1_000_000 }, scan: (() -> Flow<Advertisement>)? = null,
+        onHandleMigrated: suspend (String, String) -> Unit = { _, _ -> },
         onLinked: suspend (RememberedDevice, DeviceCard, DeviceLink, Long?, Long?, Long?, (BackfillProgress?) -> Unit) -> Unit = { _, _, _, _, _, _, _ -> }): DeviceInputs {
         val context = RuntimeEnvironment.getApplication()
         val prefs = context.getSharedPreferences("hub-119", Context.MODE_PRIVATE).apply { edit().clear().commit() }
-        return DeviceInputs(cards, store, AndroidHubRepository(prefs), { _, _ -> radio.connect() },
+        val repo = AndroidHubRepository(prefs)
+        return DeviceInputs(cards, store, repo, { _, _ -> radio.connect() },
             object : Toolbox {
                 override val crypto: CryptoPort get() = error("unused")
                 override fun opusDecoder(sampleRate: Int, channels: Int): OpusDecoder = error("unused")
@@ -77,7 +79,10 @@ class Device119Test {
                 override fun monotonicMillis() = elapsed()
                 override fun zoneOffsetMinutes() = 0
             }, object : PlatformExtras {}, scan ?: { radio.ads }, { _, _ -> }, AndroidDevicePlatform::legacyIdentity,
-            worker, onLinked = onLinked)
+            worker, onLinked = onLinked, onHandleMigrated = { oldAddr, newAddr ->
+                repo.rebindHandle(oldAddr, newAddr)
+                onHandleMigrated(oldAddr, newAddr)
+            })
     }
     private suspend fun until(condition: () -> Boolean) = withTimeout(3000) { while (!condition()) delay(1) }
 
@@ -239,7 +244,7 @@ class Device119Test {
         val prefs = context.getSharedPreferences("devices", Context.MODE_PRIVATE)
         val cardPrefs = context.getSharedPreferences("device-cards", Context.MODE_PRIVATE)
         val store = AndroidPairedDeviceStore(prefs)
-        val row = RememberedDevice("AA:BB:CC:DD:EE:FF", "omi", "设备", 123, 2)
+        val row = RememberedDevice("AA:BB:CC:DD:EE:FF", "omi", "设备", 123, 2, "7C:E9:13:61:8E:77", true)
         store.write(listOf(row)); cardPrefs.edit().putBoolean("enabled:omi", true).putLong("last-attempt", 999).commit()
         val dir = File(context.cacheDir, "devices-119").apply { mkdirs() }
         BackupSettings.capture(context, dir) { _, _ -> "" }
@@ -247,6 +252,35 @@ class Device119Test {
         store.write(emptyList()); cardPrefs.edit().clear().commit()
         BackupSettings.apply(context, dir) { _, _, _ -> }
         assertEquals(listOf(row), store.read()); assertTrue(cardPrefs.getBoolean("enabled:omi", false))
+    }
+
+    @Test fun rotatedBleAddressRebindsRememberedDevicePreservingCustomNameAndHistory() = runBlocking {
+        val oldRow = RememberedDevice("11:22:33:44:55:66", "omi", "我的录音豆", hardwareId = "7C:E9:13:61:8E:77", customName = true)
+        val store = Store(listOf(oldRow))
+        val radio = Radio()
+        val job = SupervisorJob()
+        val worker = CoroutineScope(coroutineContext + job)
+        val migrated = mutableListOf<Pair<String, String>>()
+        val managed = inputs(Cards(card()), store, radio, worker, onHandleMigrated = { oldAddr, newAddr -> migrated += oldAddr to newAddr })
+        try {
+            val events = mutableListOf<app.resound.devices.android.DeviceRebind>()
+            val collectJob = worker.launch(start = CoroutineStart.UNDISPATCHED) { managed.rebinds.collect { events += it } }
+            assertTrue(managed.rebindRotatedAddress("11:22:33:44:55:66", "53:5B:4E:40:3D:66", "7C:E9:13:61:8E:77", "D3200"))
+            val updated = store.rows.single()
+            assertEquals("53:5B:4E:40:3D:66", updated.address)
+            assertEquals("我的录音豆", updated.name)
+            assertTrue(updated.customName)
+            assertEquals("7C:E9:13:61:8E:77", updated.hardwareId)
+            assertEquals(listOf("11:22:33:44:55:66" to "53:5B:4E:40:3D:66"), migrated)
+            until { events.isNotEmpty() }
+            assertEquals("我的录音豆", events.first().name)
+
+            managed.rename("53:5B:4E:40:3D:66", "会议专用豆")
+            until { store.rows.single().name == "会议专用豆" && managed.devices.value.single().name == "会议专用豆" }
+            collectJob.cancel()
+        } finally {
+            job.cancelAndJoin()
+        }
     }
 
 

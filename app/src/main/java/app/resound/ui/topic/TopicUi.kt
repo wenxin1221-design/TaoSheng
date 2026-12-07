@@ -402,7 +402,13 @@ fun TopicSheet(id: Long, onDismiss: () -> Unit) {
         if (!actionBusy) {
             actionBusy = true
             // 卡 217：“继续整理/补上”只补缺块，保留已整理好的；“全部重新生成”在“⋯”里
-            scope.launch { try { guarded(context) { AppGraph.topics.retryFailedBlocks(t.id) } } finally { actionBusy = false } }
+            scope.launch {
+                try {
+                    if (guarded(context) { AppGraph.topics.retryFailedBlocks(t.id) }) {
+                        Toast.makeText(context, "已提交，正在排队补上未完成的部分", Toast.LENGTH_SHORT).show()
+                    }
+                } finally { actionBusy = false }
+            }
         }
     }
     val summarizeNow: () -> Unit = {

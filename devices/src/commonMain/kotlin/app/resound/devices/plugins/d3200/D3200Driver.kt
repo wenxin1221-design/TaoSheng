@@ -14,9 +14,11 @@ class D3200Driver : DeviceDriver, LocalFileTransferDriver {
     override val meta = DriverMeta("d3200", DriverTier.Plugin, Stability.Trial,
         LocalizedText("安克 / 飞书录音豆 D3200"), listOf("安克录音豆", "飞书录音豆"), maintainer = "xhp1211")
     private val observed = MutableStateFlow<Map<String, String>>(emptyMap())
+    fun hardwareId(ad: Advertisement): String? =
+        ad.manufacturerData.entries.firstNotNullOfOrNull { BeanLight.classicAddress(it.key, it.value) }
     override fun match(ad: Advertisement): MatchConfidence {
         val matched = ad.services.any { it.equals(D3200Protocol.SERVICE, true) }
-        if (matched) ad.manufacturerData.entries.firstNotNullOfOrNull { BeanLight.classicAddress(it.key, it.value) }?.let { address ->
+        if (matched) hardwareId(ad)?.let { address ->
             observed.update { it + (ad.platformHandle to address) }
         }
         return if (matched) MatchConfidence.Certain else MatchConfidence.None

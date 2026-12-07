@@ -34,7 +34,9 @@ internal class AndroidPairedDeviceStore(private val prefs: SharedPreferences) : 
         (0 until rows.length()).map { rows.getJSONObject(it) }.map { row ->
             RememberedDevice(row.getString("address"), row.getString("cardId"), row.getString("name"),
                 if (row.has("gapStart")) row.getLong("gapStart") else null,
-                if (row.has("clockOffset")) row.getLong("clockOffset") else null)
+                if (row.has("clockOffset")) row.getLong("clockOffset") else null,
+                row.optString("hardwareId").takeIf { it.isNotBlank() },
+                row.optBoolean("customName", false))
         }.filter { BluetoothAdapter.checkBluetoothAddress(it.address) }.distinctBy { it.address }
     }.onFailure {
         FailureNotes.record("devices/AndroidDevices.kt:28", it)
@@ -42,7 +44,8 @@ internal class AndroidPairedDeviceStore(private val prefs: SharedPreferences) : 
     override fun write(devices: List<RememberedDevice>) {
         val rows = JSONArray()
         devices.forEach { rows.put(JSONObject().put("address", it.address).put("cardId", it.cardId).put("name", it.name)
-            .put("gapStart", it.gapStart).put("clockOffset", it.clockOffset)) }
+            .put("gapStart", it.gapStart).put("clockOffset", it.clockOffset)
+            .put("hardwareId", it.hardwareId).put("customName", it.customName)) }
         check(prefs.edit().putString("paired", rows.toString()).commit()) { "设备设置保存失败" }
     }
 }
@@ -113,6 +116,12 @@ internal fun createDevices(app: ResoundApp, cards: DeviceCards): DeviceInputs {
         scheduleManual = { address,ids -> DeviceSyncScheduler.enqueue(app,address,ids) },
         cancelManual = { address -> DeviceSyncScheduler.cancel(app,address) },
         fileSyncRows = { address -> app.database.deviceSync().rows(address) },
+        onHandleMigrated = { oldAddress, newAddress ->
+            (platform.repository as? AndroidHubRepository)?.rebindHandle(oldAddress, newAddress)
+            app.database.deviceSync().migrateDevice(oldAddress, newAddress)
+            archives.rebindHandle(oldAddress, newAddress)
+            syncs.remove(oldAddress)
+        },
         onDriverLinked = { row, connection, link, manual, selectedIds, progress ->
             val auto = connection.settings?.schema()?.firstOrNull { it.key == "autoSync" }?.value as? SettingValue.Bool
             if (manual || auto?.value != false) {

@@ -179,4 +179,36 @@ class LlmAdaptive218Test {
         assertEquals("模型思考中 · 已收到 3,200 字", formatLlmReceiveProgress(3200, 0))
         assertEquals("正在写结果 · 已收到 1,800 字", formatLlmReceiveProgress(3200, 1800))
     }
+
+    @Test fun geminiEndpointAndOptionsStripTemperatureAndAdaptReasoningEffort() {
+        assertEquals(
+            listOf("https://generativelanguage.googleapis.com/v1beta/openai"),
+            EndpointRules.bases("https://generativelanguage.googleapis.com/v1beta/openai", "/v1beta/openai")
+        )
+        val lite = LlmPreset("g1", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite")
+        val liteJson = Obj().put("temperature", 0.2).put("max_tokens", 8192)
+        applyNetOptions(lite, liteJson, thinking = false, adaptiveJson = true)
+        assertFalse(liteJson.has("temperature"))
+        assertEquals("minimal", liteJson.getString("reasoning_effort"))
+        assertEquals(16_384, liteJson.getInt("max_tokens"))
+
+        val flash38 = lite.copy(model = "gemini-3.8-flash")
+        val f38Json = Obj().put("temperature", 0.2).put("max_tokens", 8192)
+        applyNetOptions(flash38, f38Json, thinking = false, adaptiveJson = true)
+        assertFalse(f38Json.has("temperature"))
+        assertEquals("low", f38Json.getString("reasoning_effort"))
+
+        val hydrogen = lite.copy(model = "gemini-4-hydrogen")
+        val hThink = Obj().put("temperature", 0.2).put("max_tokens", 8192)
+        applyNetOptions(hydrogen, hThink, thinking = true, adaptiveJson = true)
+        assertFalse(hThink.has("temperature"))
+        assertFalse(hThink.has("reasoning_effort"))
+        assertEquals(NetLlmClient.THINKING_JSON_OUTPUT_TOKENS, hThink.getInt("max_tokens"))
+
+        val hStream = Obj().put("stream", true).put("temperature", 0.2).put("max_tokens", 4096)
+        applyNetOptions(hydrogen, hStream, adaptiveJson = false)
+        assertFalse(hStream.has("temperature"))
+        assertEquals("low", hStream.getString("reasoning_effort"))
+        assertEquals(16_384, hStream.getInt("max_tokens"))
+    }
 }

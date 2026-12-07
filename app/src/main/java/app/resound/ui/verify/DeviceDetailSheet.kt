@@ -11,6 +11,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
@@ -21,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -32,6 +35,7 @@ import app.resound.devices.hub.DisableReason
 import app.resound.ui.theme.Rs
 import app.resound.ui.theme.RsType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -72,9 +76,50 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
     var fileStatuses by remember { mutableStateOf<Map<String, app.resound.devices.OfflineFileStatus>>(emptyMap()) }
     var selectedFiles by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingOff by remember { mutableStateOf<LightMode?>(null) }
+    var renaming by remember { mutableStateOf(false) }
+    var renameText by remember(d.address, d.name) { mutableStateOf(d.name) }
+    var offlineLoadingStage by remember { mutableStateOf<String?>(null) }
+    var offlineLoadError by remember { mutableStateOf<String?>(null) }
+    var offlineLoadJob by remember { mutableStateOf<Job?>(null) }
+    var onlyUnimported by remember { mutableStateOf(false) }
     var disabled by remember { mutableStateOf(inputs?.disabledReason(d.address)) }
     val status = connected[d.address]?.status ?: live?.status ?: cached[d.address] ?: previewStatus
     val prefs = remember { context.getSharedPreferences("device-ui", android.content.Context.MODE_PRIVATE) }
+    fun loadOfflineFiles() {
+        val target = inputs ?: return
+        if (busy != null || manual?.running == true || offlineLoadingStage != null) return
+        offlineLoadError = null
+        offlineLoadingStage = "正在连接设备…"
+        offlineLoadJob = scope.launch {
+            busy = "正在读取离线录音…"
+            error = null; notice = null
+            try {
+                target.withDevice(d.address) { conn ->
+                    offlineLoadingStage = "正在刷新设备状态…"
+                    conn.controls.refresh()
+                    if (conn.status.value.recording != RecordingState.Stopped) throw DeviceException(ErrorCode.StateConflict)
+                    offlineLoadingStage = "正在读取离线录音列表…"
+                    val listed = conn.files?.list()?.sortedByDescending { it.start.epochMillis }
+                        ?: throw DeviceException(ErrorCode.Unsupported)
+                    offlineLoadingStage = "正在核对本地导入进度…"
+                    fileStatuses = target.offlineFileStatuses(d.address, listed)
+                    selectedFiles = emptySet()
+                    onlyUnimported = false
+                    selectableFiles = listed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DeviceException) {
+                offlineLoadError = e.code.text()
+            } catch (_: Exception) {
+                offlineLoadError = "读取离线录音失败，请靠近手机后重试"
+            } finally {
+                offlineLoadingStage = null
+                offlineLoadJob = null
+                busy = null
+            }
+        }
+    }
 
     fun run(label: String, block: suspend (DriverConnection) -> Unit) {
         val target = inputs ?: return
@@ -160,6 +205,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
             if (inputs != null || previewInfo != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Pill(if (live == null) "连接并读取" else "刷新", filled = live == null) { load() }
+                    if (inputs != null) Pill("重命名", filled = false) { renameText = d.name; renaming = true }
                     busy?.let { Text(it, style = RsType.caption, color = c.textTertiary) }
                 }
             }
@@ -221,16 +267,9 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
             }
             // 离线录音
             if ((inputs != null || previewInfo != null) && meta?.tier == DriverTier.Plugin && (info == null || Capability.Files in info.capabilities)) {
-                ActionButton("选择离线录音",ActionKind.Secondary,enabled = busy == null && manual?.running != true) {
-                    run("正在读取文件列表…") { conn ->
-                        conn.controls.refresh()
-                        if (conn.status.value.recording != RecordingState.Stopped) throw DeviceException(ErrorCode.StateConflict)
-                        val listed = conn.files?.list()?.sortedByDescending { it.start.epochMillis }
-                            ?: throw DeviceException(ErrorCode.Unsupported)
-                        fileStatuses = inputs?.offlineFileStatuses(d.address, listed).orEmpty()
-                        selectedFiles = emptySet()
-                        selectableFiles = listed
-                    }
+                ActionButton(if (offlineLoadingStage != null) offlineLoadingStage!! else "选择离线录音", ActionKind.Secondary,
+                    enabled = busy == null && manual?.running != true && offlineLoadingStage == null) {
+                    loadOfflineFiles()
                 }
                 ActionButton(if (manual?.running == true) "正在检查…" else "立即检查离线录音", ActionKind.Secondary, enabled = busy == null && manual?.running != true) {
                     error = null; notice = null
@@ -294,15 +333,100 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
             Text("忘记后不再自动连接；系统蓝牙里的配对不受影响。", style = RsType.caption, color = c.textTertiary)
         }
     }
+    if (renaming) {
+        AlertDialog(
+            onDismissRequest = { renaming = false },
+            title = { Text("重命名设备") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BasicTextField(
+                        value = renameText,
+                        onValueChange = { if (it.length <= 40) renameText = it },
+                        singleLine = true,
+                        textStyle = RsType.body.copy(color = c.text),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.fill).padding(12.dp)
+                    )
+                    Text("设备更换临时蓝牙地址后，新名字仍会自动保留。", style = RsType.caption, color = c.textTertiary)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = renameText.trim().isNotEmpty(), onClick = {
+                    inputs?.rename(d.address, renameText)
+                    renaming = false
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = false }) { Text("取消") } }
+        )
+    }
+    if (offlineLoadingStage != null || offlineLoadError != null) {
+        AlertDialog(
+            onDismissRequest = {
+                if (offlineLoadingStage != null) offlineLoadJob?.cancel()
+                offlineLoadError = null
+            },
+            title = { Text(if (offlineLoadError != null) "未能读取离线录音" else "正在读取离线录音") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (offlineLoadError != null) {
+                        Text(offlineLoadError!!, style = RsType.body, color = c.warning)
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp, color = c.accent)
+                            Text(offlineLoadingStage.orEmpty(), style = RsType.body, color = c.text)
+                        }
+                        Text("蓝牙握手并分页拉取设备文件可能需要几秒到数十秒，请保持设备靠近手机。", style = RsType.caption, color = c.textTertiary)
+                    }
+                }
+            },
+            confirmButton = {
+                if (offlineLoadError != null) {
+                    TextButton(onClick = { offlineLoadError = null; loadOfflineFiles() }) { Text("重试") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    offlineLoadJob?.cancel()
+                    offlineLoadError = null
+                }) { Text(if (offlineLoadError != null) "关闭" else "取消") }
+            }
+        )
+    }
     selectableFiles?.let { files ->
         val importedCount = files.count { fileStatuses[it.id]?.importState == app.resound.devices.OfflineImportState.Imported }
+        val unimportedIds = remember(files, fileStatuses) {
+            files.filter { fileStatuses[it.id]?.importState != app.resound.devices.OfflineImportState.Imported }.map { it.id }
+        }
+        val visibleFiles = remember(files, fileStatuses, onlyUnimported) {
+            if (!onlyUnimported) files else files.filter { fileStatuses[it.id]?.importState != app.resound.devices.OfflineImportState.Imported }
+        }
+        val selectedImportedCount = selectedFiles.count { fileStatuses[it]?.importState == app.resound.devices.OfflineImportState.Imported }
         AlertDialog(onDismissRequest = { selectableFiles = null },title = { Text("选择离线录音") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("只补传勾选的已保存文件，其余历史队列保留。共 ${files.size} 条（已导入 $importedCount 条），已选 ${selectedFiles.size} 条。")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Pill(if (onlyUnimported) "只看未完整" else "全部(${files.size})", filled = onlyUnimported) { onlyUnimported = !onlyUnimported }
+                        if (unimportedIds.isNotEmpty()) {
+                            Pill("全选未导入", filled = false) {
+                                var bytes = 0
+                                val picked = linkedSetOf<String>()
+                                for (fid in unimportedIds) {
+                                    val size = fid.encodeToByteArray().size
+                                    if (bytes + size > 6000) break
+                                    picked += fid; bytes += size
+                                }
+                                selectedFiles = picked
+                            }
+                        }
+                        if (selectedFiles.isNotEmpty()) {
+                            Pill("清空", filled = false) { selectedFiles = emptySet() }
+                        }
+                    }
+                    if (selectedImportedCount > 0) Text("注意：已勾选 $selectedImportedCount 条已 100% 导入的录音，补传会触发重新导入。", style = RsType.caption, color = c.warning)
                     if (selectedFiles.sumOf { it.encodeToByteArray().size } > 6000) Text("本次选择较多，请分批补传。")
-                    LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                        items(files,key = { it.id }) { file ->
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        items(visibleFiles, key = { it.id }) { file ->
                             val st = fileStatuses[file.id]
                             val statusText = when (st?.importState) {
                                 app.resound.devices.OfflineImportState.Imported -> "已导入 · 涵盖 100%"
@@ -318,7 +442,7 @@ internal fun DeviceDetailBody(d: DeviceState, inputs: DeviceInputs?, meta: Drive
                                 app.resound.devices.OfflineImportState.Partial -> c.warning
                                 else -> c.textTertiary
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                                 Checkbox(checked = file.id in selectedFiles,onCheckedChange = { checked ->
                                     selectedFiles = if(checked) selectedFiles+file.id else selectedFiles-file.id
                                 })

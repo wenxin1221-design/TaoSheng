@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
 import app.resound.devices.*
 import app.resound.devices.android.DeviceInputs
+import app.resound.devices.android.DeviceRebind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -74,6 +75,30 @@ class AndroidInputDevices(context: Context) : InputDevices {
                         it.status == DeviceStatus.Live || it.status == DeviceStatus.Backfilling))
                 }
             }.collect { routes -> synchronized(this@AndroidInputDevices) { cardRoutes = routes; refresh() } }
+        }
+        scope.launch {
+            devices.rebinds.collect { applyCardRebind(it) }
+        }
+    }
+    @Synchronized private fun applyCardRebind(rebind: DeviceRebind) {
+        val oldKey = DeviceInputs.deviceKey(rebind.oldAddress)
+        val newKey = DeviceInputs.deviceKey(rebind.newAddress)
+        val updated = when (val current = choice.value) {
+            is InputChoice.Device -> if (current.key == oldKey) InputChoice.Device(newKey, rebind.name) else current
+            is InputChoice.Auto -> {
+                var hit = false
+                val nextOrder = current.order.map {
+                    if (it.key == oldKey) { hit = true; it.copy(key = newKey, name = rebind.name) } else it
+                }
+                if (hit) current.copy(order = nextOrder) else current
+            }
+            InputChoice.Phone -> current
+        }
+        if (updated != choice.value) {
+            prefs.write(updated)
+            mutableChoice.value = updated
+            onChoice(updated)
+            refresh()
         }
     }
     private val mutableChoice = MutableStateFlow(prefs.read())

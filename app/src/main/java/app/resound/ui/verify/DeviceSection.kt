@@ -89,9 +89,12 @@ fun DeviceSection(devices: Devices, cards: DeviceCards, scanError: kotlinx.corou
             if (scanning || found.isNotEmpty()) {
                 if (paired.isNotEmpty()) Divider64()
                 ScanHeader(scanning, found.isEmpty())
-                found.filter { f -> paired.none { it.address == f.address } }.forEach { f ->
-                    Divider64()
-                    FoundRow(f,discoveredAt[f.address]) { devices.pair(f) }
+                val visibleFound = found.filter { f -> inputs?.isKnownFound(f) != true && paired.none { it.address == f.address } }
+                visibleFound.forEach { f ->
+                    key(f.address) {
+                        Divider64()
+                        FoundRow(f, discoveredAt[f.address]) { devices.pair(f) }
+                    }
                 }
             }
             if (paired.isEmpty() && !scanning && found.isEmpty()) {

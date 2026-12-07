@@ -145,6 +145,7 @@ class TopicBlockProcessor(
             // 等待转写阶段不算整理超时；首次真正开始/恢复整理时建立整理计时。
             if (state.generationStartedAt == null) save(state.copy(generationStartedAt = now(), progress = state.progress.copy(lastProgressAt = now())))
             onWork()
+            progress(blocks, waits, !network, ended)
             val gate = Semaphore(PARALLEL)
             // 某块的请求自己抛出取消时，要让整轮一起停（与串行时一致），不能只悄悄取消这一块。
             try { coroutineScope { for (w in work) launch { try { gate.withPermit {

@@ -102,6 +102,12 @@ internal class DeviceArchiveRepository(
         write(manifest(value.id),json.encodeToString(value))
         rows.update { list -> list.filterNot { it.id == value.id } + value }
     }
+    suspend fun rebindHandle(oldHandle: String, newHandle: String) = withContext(Dispatchers.IO) { gate.withLock {
+        if (oldHandle == newHandle) return@withLock
+        rows.value.filter { it.localDeviceHandle == oldHandle }.forEach { record ->
+            saveLocked(record.copy(localDeviceHandle = newHandle))
+        }
+    } }
     private suspend fun update(id: String, transform: (DeviceArchiveRecord) -> DeviceArchiveRecord) = gate.withLock {
         rows.value.firstOrNull { it.id == id }?.let { saveLocked(transform(it)) }
     }

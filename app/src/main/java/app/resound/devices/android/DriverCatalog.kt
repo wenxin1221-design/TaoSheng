@@ -12,7 +12,7 @@ internal object DriverCatalog {
         val driver = D3200Driver()
         val transport = DeviceCard(driver.meta.id, driver.meta.name.zh, 1, "0.2.22", CardStatus.Trial, Transport.Ble,
             CardMatch(), link = LinkParams(mtu = 517), offline = OfflineMode.Files, filePlugin = driver.meta.id)
-        return listOf(RegisteredDriver(driver, transport))
+        return listOf(RegisteredDriver(driver, transport, driver::hardwareId))
     }
     /** 裸 160 字节 Opus 包按原协议封装到 Ogg，队列仍持久化原始数据以支持精确续传。 */
     fun encode(driverId: String, input: File, output: File): Boolean {

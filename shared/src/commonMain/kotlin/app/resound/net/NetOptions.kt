@@ -71,6 +71,21 @@ internal fun applyNetOptions(preset: LlmPreset, body: Obj, thinking: Boolean = f
         host == "tokenhub.tencentmaas.com" && model in setOf("hy3", "hy4-preview") -> {
             body.put("reasoning_effort", "low").put("max_tokens", 16_384)
         }
+        host == "generativelanguage.googleapis.com" || model.startsWith("gemini-") || model.startsWith("google/gemini-") -> {
+            // Gemini 3.5 Flash-Lite / 3.6 Flash 要求移除 deprecated sampling parameters；Gemini 3/4 不可设为 none。
+            body.remove("temperature")
+            val isGemini3Or4 = Regex("""(?:^|/)gemini-(?:3|4)(?:[.-]|$)""").containsMatchIn(model)
+            val isFlashLite = model.contains("flash-lite") && !model.contains("3.8-flash")
+            if (isGemini3Or4) {
+                if (stream || (adaptiveJson && !thinking)) {
+                    body.put("reasoning_effort", if (!stream && adaptiveJson && isFlashLite) "minimal" else "low")
+                }
+                val minOut = if (thinking) NetLlmClient.THINKING_JSON_OUTPUT_TOKENS else 16_384
+                if (body.optInt("max_tokens", 0) < minOut) body.put("max_tokens", minOut)
+            } else if (thinking) {
+                body.put("max_tokens", NetLlmClient.THINKING_JSON_OUTPUT_TOKENS)
+            }
+        }
     }
     // 不分服务商：明确开了思考就不再要求 JSON 结构化输出。不少服务商的思考模式不支持它，
     // 有的直接拒收，有的偶发吐出残缺内容；提示词已要求只输出 JSON，解析也能去掉代码围栏等包装。

@@ -6,7 +6,7 @@ object EndpointRules {
         val suffix = listOf("/audio/transcriptions", "/chat/completions", "/models").firstOrNull { value.endsWith(it) }
         val base = if(suffix != null) value.removeSuffix(suffix) else value
         val path = if(suffix != null) decodedPath.removeSuffix(suffix) else decodedPath
-        return if(Regex("/v[0-9]+(?:beta[0-9]*)?$").containsMatchIn(path)) listOf(base)
+        return if(Regex("/v[0-9]+(?:beta[0-9]*)?(?:/openai)?$").containsMatchIn(path)) listOf(base)
         else if(suffix != null) listOf(base,"$base/v1") else listOf("$base/v1",base)
     }
     fun isLocalHost(host: String): Boolean {

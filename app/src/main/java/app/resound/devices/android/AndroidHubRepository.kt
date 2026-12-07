@@ -34,6 +34,27 @@ class AndroidHubRepository(private val prefs: SharedPreferences) : HubRepository
         }
         check(edit.commit())
     }
+    /** 设备随机 BLE 地址轮换后把选中句柄与 handle 级缓存迁到新句柄，同时保留 id 级配置与进度。 */
+    fun rebindHandle(oldHandle: String, newHandle: String) {
+        if (oldHandle == newHandle) return
+        val saved = selections().firstOrNull { it.platformHandle == oldHandle } ?: return
+        val oldKey = "handle:$oldHandle"
+        val newKey = "handle:$newHandle"
+        val oldPrefix = namespace(saved.driverId, oldKey)
+        val newPrefix = namespace(saved.driverId, newKey)
+        val edit = prefs.edit()
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith(oldPrefix) && v is String) edit.putString(newPrefix + k.removePrefix(oldPrefix), v)
+        }
+        if (saved.deviceId == null) {
+            prefs.getString(disableKey(saved.driverId, oldKey), null)?.let {
+                edit.putString(disableKey(saved.driverId, newKey), it)
+            }
+        }
+        check(edit.commit())
+        save(DriverSelection(newHandle, saved.driverId, saved.deviceId))
+        forget(oldHandle)
+    }
     private fun namespace(driver: String, device: String) = "store/${component(driver)}/${component(device)}/"
     private fun disableKey(driver: String, device: String) = "disabled/${component(driver)}/${component(device)}"
     override fun disabled(driverId: String, deviceKey: String) = prefs.getString(disableKey(driverId, deviceKey), null)?.let(DisableReason::valueOf)

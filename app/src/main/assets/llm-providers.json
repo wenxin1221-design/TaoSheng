@@ -76,6 +76,20 @@
     "balance": null, "keyUrl": "https://platform.openai.com/api-keys", "note": "美元计价，需受支持地区与网络；API 计费独立于 ChatGPT 订阅。"
   },
   {
+    "id": "gemini",
+    "name": "Google Gemini",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "models": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+    "contextTokens": {
+      "gemini-3.5-flash-lite": 1048576,
+      "gemini-3.8-flash": 1048576,
+      "gemini-4-hydrogen": 1048576
+    },
+    "balance": null,
+    "keyUrl": "https://aistudio.google.com/apikey",
+    "note": "Google AI Studio OpenAI 兼容接口（需受支持网络环境）；可在编辑页点“拉取模型”获取更多模型。"
+  },
+  {
     "id": "opencode-go",
     "name": "OpenCode Go",
     "baseUrl": "https://opencode.ai/inference/go/openai/v1",
